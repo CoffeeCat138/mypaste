@@ -2,7 +2,7 @@
 
 一个部署在 **Cloudflare Workers + D1** 上的单文件在线云剪贴板，零构建依赖、同源部署。支持 Markdown / LaTeX / 代码高亮与代码块复制、实时分栏预览、PBKDF2 密码保护、全局创建/编辑/删除验证、自动过期清理，以及可选接入**阿里云内容安全增强版**进行自动内容审核。
 
-项目地址：[https://github.com/CoffeeCat138/mypaste](https://github.com/CoffeeCat138/mypaste)
+项目地址：[https://github.com/CoffeeCat138/mypaste](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2FCoffeeCat138%2Fmypaste)
 
 ---
 
@@ -40,7 +40,7 @@
 
 ### 1. 创建并初始化 D1 数据库
 
-1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com)，进入 **Workers & Pages** → **D1**。
+1. 登录 [Cloudflare Dashboard](https://www.google.com/search?q=https%3A%2F%2Fdash.cloudflare.com)，进入 **Workers & Pages** → **D1**。
 2. 点击 **Create database**（例如命名为 `clipboard-db`），记下数据库 ID。
 3. 在数据库的 **Console** 中依次执行以下 SQL：
 
@@ -66,6 +66,7 @@ CREATE TABLE create_tokens (
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
 );
+CREATE INDEX idx_create_tokens_expires_at ON create_tokens(expires_at);
 ```
 
 
@@ -95,7 +96,7 @@ CREATE TABLE create_tokens (
 | `CREATE_PASSWORD` | 未启用 | 设为 `"true"` 时开启全局密码验证（新建、编辑、删除均需校验）。 | `true` |
 | `ALLOWED_PASSWORDS` | `[]` | JSON 数组字符串，列出允许通过全局验证的密码列表。开启 `CREATE_PASSWORD` 时必填。 | `["pass1","pass2"]` |
 | `ENABLE_ACCESS_PASSWORD` | `"true"` | 设为 `"false"` 时关闭单条剪贴板的访问密码功能（隐藏相关输入框且 API 忽略密码字段；已有密码的历史剪贴板仍保持验证）。 | `false` |
-| `PBKDF2_ITERATIONS` | `10000` | 可选。访问密码的 PBKDF2 迭代次数，合法范围 `1000`–`1000000`。值越大越耗 CPU，请结合 Workers 配额调整。 | `10000` |
+| `PBKDF2_ITERATIONS` | `10000` | 可选。访问密码的 PBKDF2 迭代次数，合法范围 `1000`–`100000`（受 Cloudflare Workers Web Crypto API 上限约束）。值越大越耗 CPU，请结合 Workers 配额调整。 | `10000` |
 
 ### 阿里云内容安全审核配置（可选）
 
@@ -149,7 +150,7 @@ CREATE TABLE create_tokens (
 
 - **前端 CDN 依赖**：页面通过 CDN 加载 Tailwind CSS，启用 Markdown 时还会加载 `luogu-renderer`、`KaTeX`、`PrismJS` 与 `DOMPurify`。若网络无法访问 CDN，Markdown 内容会自动降级为纯文本以保证可用性与安全性。
 - **内存限速局限**：内置限速基于单个 Worker isolate 内存计数，冷启动或跨边缘节点时不共享。如需严格的全局防刷，建议在 Cloudflare 控制台配合 WAF Rate Limiting 规则使用。
-- **阿里云审核配额与耗时**：开启内容审核后，每次创建和编辑都会实时请求阿里云接口（单段超时 10 秒），超长文本会触发多次分段调用，请注意阿里云账号的免费额度/计费策略，并尽量使用 RAM 子账号最小权限 AccessKey。
+- **阿里云审核配额与耗时**：开启内容审核后，每次创建和编辑都会实时请求阿里云接口（单段超时 10 秒，4 路并发分段审查，单次上限 40 段以适配 Workers 子请求限制），超长文本会触发多次分段调用，请注意阿里云账号的免费额度/计费策略，并尽量使用 RAM 子账号最小权限 AccessKey。
 - **Markdown 开关不可逆**：是否在页面加载 Markdown 渲染器在创建时决定，创建后无法切换。
 - **务必启用 HTTPS**：密码传输依赖 TLS 加密，请始终通过 HTTPS 访问你的 Worker 或自定义域名。
 
@@ -163,8 +164,8 @@ MIT License
 
 ## 🙏 致谢
 
-- [Tailwind CSS](https://tailwindcss.com/)
-- [luogu-renderer](https://github.com/luogu-dev/luogu-renderer)
-- [KaTeX](https://katex.org/)
-- [PrismJS](https://prismjs.com/)
-- [DOMPurify](https://github.com/cure53/DOMPurify)
+- [Tailwind CSS](https://www.google.com/search?q=https%3A%2F%2Ftailwindcss.com%2F)
+- [luogu-renderer](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fluogu-dev%2Fluogu-renderer)
+- [KaTeX](https://www.google.com/search?q=https%3A%2F%2Fkatex.org%2F)
+- [PrismJS](https://www.google.com/search?q=https%3A%2F%2Fprismjs.com%2F)
+- [DOMPurify](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fcure53%2FDOMPurify)
