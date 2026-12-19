@@ -11,6 +11,8 @@ const DEFAULT_EXPIRY_DAYS = 3;
 const CREATE_TOKEN_COOKIE = 'create_token';
 const CREATE_TOKEN_TTL_MS = 10 * 60 * 1000; // 创建令牌有效期 10 分钟
 const PBKDF2_DEFAULT_ITERATIONS = 10000;
+const PBKDF2_MAX_ITERATIONS = 100000;        // Cloudflare Workers Web Crypto PBKDF2 上限
+const MAX_RATE_LIMIT_ENTRIES = 5000;         // 内存限速表容量上限（超出后按 FIFO 淘汰）
 const PROJECT_NAME = 'mypaste';
 const PROJECT_URL = 'https://github.com/CoffeeCat138/mypaste';
 const RATE_LIMITS = {
@@ -28,6 +30,9 @@ const DEFAULT_ALIYUN_MODERATION_SERVICE = 'ugc_moderation_byllm';
 const DEFAULT_ALIYUN_MODERATION_ACTION = 'TextModerationPlus';
 const ALIYUN_MODERATION_DEFAULT_CHUNK_SIZE = 600; // 普通文本审核服务单次上限 600 字
 const ALIYUN_MODERATION_LLM_CHUNK_SIZE = 2000;    // ugc_moderation_byllm 系列单次上限 2000 字
+const ALIYUN_MODERATION_CHUNK_OVERLAP = 50;       // 分段重叠字符数，降低跨段敏感词绕过风险
+const ALIYUN_MODERATION_CONCURRENCY = 4;          // 分段审核并发度，控制长文本总耗时
+const ALIYUN_MODERATION_MAX_CHUNKS = 40;          // 单次最多分段数（预留空间以防超出 Workers 50 子请求上限）
 const ALIYUN_MODERATION_TIMEOUT_MS = 10000;
 
 // 常见风险标签的中文说明映射（未命中时回退显示原始标签）
@@ -75,7 +80,7 @@ function recordRateLimitHit(ip, key, { limit, windowMs }) {
     rateLimitStore.set(bucketKey, bucket);
   }
   bucket.count += 1;
-  if (rateLimitStore.size > 5000) pruneRateLimitStore(now);
+  if (rateLimitStore.size > MAX_RATE_LIMIT_ENTRIES) pruneRateLimitStore(now);
   return bucket.count > limit;
 }
 
@@ -87,6 +92,14 @@ function clearRateLimit(ip, key) {
 function pruneRateLimitStore(now = Date.now()) {
   for (const [key, bucket] of rateLimitStore) {
     if (bucket.resetAt <= now) rateLimitStore.delete(key);
+  }
+  // 清理过期项后若仍超限，按插入顺序淘汰最旧条目，避免高并发下每次请求 O(N) 全表扫描
+  if (rateLimitStore.size > MAX_RATE_LIMIT_ENTRIES) {
+    let overflow = rateLimitStore.size - MAX_RATE_LIMIT_ENTRIES;
+    for (const key of rateLimitStore.keys()) {
+      rateLimitStore.delete(key);
+      if (--overflow <= 0) break;
+    }
   }
 }
 
@@ -129,7 +142,7 @@ function clearCreateTokenCookie(secure) {
 // 存储格式：<盐hex>:<迭代次数>:<哈希hex>
 function getPbkdf2Iterations(env) {
   const parsed = parseInt(env.PBKDF2_ITERATIONS, 10);
-  if (Number.isInteger(parsed) && parsed >= 1000 && parsed <= 1000000) return parsed;
+  if (Number.isInteger(parsed) && parsed >= 1000 && parsed <= PBKDF2_MAX_ITERATIONS) return parsed;
   return PBKDF2_DEFAULT_ITERATIONS;
 }
 
@@ -159,7 +172,7 @@ async function verifyPassword(password, stored) {
   const [saltHex, iterationsStr, hashHex] = parts;
   const salt = fromHex(saltHex);
   const iterations = parseInt(iterationsStr, 10);
-  if (!salt || !Number.isInteger(iterations) || iterations < 1000 || iterations > 1000000 || !hashHex) {
+  if (!salt || !Number.isInteger(iterations) || iterations < 1000 || iterations > PBKDF2_MAX_ITERATIONS || !hashHex) {
     return false;
   }
   const hash = await pbkdf2(password, salt, iterations);
@@ -190,6 +203,9 @@ function timingSafeEqual(a, b) {
 }
 
 // ---------- 校验与解析工具 ----------
+function getByteLength(str) {
+  return new TextEncoder().encode(str).byteLength;
+}
 function isValidClipboardName(name) {
   if (typeof name !== 'string') return false;
   if (name.length === 0 || name.length > MAX_NAME_LENGTH) return false;
@@ -302,65 +318,81 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    const createVerificationEnabled = env.CREATE_PASSWORD === 'true';
-    // 是否启用单条剪贴板访问密码：默认启用；在 Workers 环境变量中设 ENABLE_ACCESS_PASSWORD=false 可关闭
-    const accessPasswordEnabled = env.ENABLE_ACCESS_PASSWORD !== 'false';
-    const allowedCreatePasswords = parseAllowedPasswords(env.ALLOWED_PASSWORDS);
-
-    // 处理 API 请求
-    if (path.startsWith('/api/')) {
-      return handleApiRequest(request, env, createVerificationEnabled, allowedCreatePasswords, accessPasswordEnabled);
-    }
-
-    // 已知静态路径直接 404，避免无效的 D1 查询
-    if (path === '/favicon.ico' || path === '/robots.txt') {
-      return new Response('Not Found', { status: 404 });
-    }
-
-    // 首页
-    if (path === '/') {
-      return htmlResponse(getHomePage());
-    }
-
-    // 剪贴板页面
-    let name;
     try {
-      name = decodeURIComponent(path.slice(1));
-    } catch (e) {
-      return new Response('Bad Request', { status: 400 });
-    }
-    if (name.includes('/')) {
-      return new Response('Not Found', { status: 404 });
-    }
+      const createVerificationEnabled = env.CREATE_PASSWORD === 'true';
+      // 是否启用单条剪贴板访问密码：默认启用；在 Workers 环境变量中设 ENABLE_ACCESS_PASSWORD=false 可关闭
+      const accessPasswordEnabled = env.ENABLE_ACCESS_PASSWORD !== 'false';
+      const allowedCreatePasswords = parseAllowedPasswords(env.ALLOWED_PASSWORDS);
 
-    const row = await getExistingClipboard(env, name);
-
-    if (!row) {
-      if (!isValidClipboardName(name)) {
-        return htmlResponse(getInvalidNamePage(name), 400);
+      // 处理 API 请求
+      if (path.startsWith('/api/')) {
+        return await handleApiRequest(request, env, createVerificationEnabled, allowedCreatePasswords, accessPasswordEnabled);
       }
-      // 剪贴板不存在（或已过期）：进入创建流程
-      const token = getCookie(request, CREATE_TOKEN_COOKIE);
-      const tokenValid = createVerificationEnabled && (await isValidCreateToken(env, token, name));
-      if (createVerificationEnabled && !tokenValid) {
-        return htmlResponse(getVerifyPage(name));
-      }
-      return htmlResponse(getCreatePage(name, accessPasswordEnabled));
-    }
 
-    const meta = {
-      name,
-      hasPassword: !!row.password_hash,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      expiresInDays: row.expires_in_days,
-      enableMarkdown: row.enable_markdown === 1,
-      createVerificationEnabled,
-      accessPasswordEnabled,
-      // 无密码剪贴板：内容直接内联进页面，省去一次 API 往返；有密码则必须验证后获取
-      inlineContent: row.password_hash ? null : row.content
-    };
-    return htmlResponse(getOpenPage(meta));
+      // 页面路由仅允许 GET / HEAD，避免无效方法触发 D1 查询
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return new Response('Method Not Allowed', {
+          status: 405,
+          headers: { 'Allow': 'GET, HEAD' }
+        });
+      }
+
+      // 已知静态路径直接 404，避免无效的 D1 查询
+      if (path === '/favicon.ico' || path === '/robots.txt') {
+        return new Response('Not Found', { status: 404 });
+      }
+
+      // 首页
+      if (path === '/') {
+        return htmlResponse(getHomePage());
+      }
+
+      // 剪贴板页面
+      let name;
+      try {
+        name = decodeURIComponent(path.slice(1));
+      } catch (e) {
+        return new Response('Bad Request', { status: 400 });
+      }
+      if (name.includes('/')) {
+        return new Response('Not Found', { status: 404 });
+      }
+
+      const row = await getExistingClipboard(env, name);
+
+      if (!row) {
+        if (!isValidClipboardName(name)) {
+          return htmlResponse(getInvalidNamePage(name), 400);
+        }
+        // 剪贴板不存在（或已过期）：进入创建流程
+        const token = getCookie(request, CREATE_TOKEN_COOKIE);
+        const tokenValid = createVerificationEnabled && (await isValidCreateToken(env, token, name));
+        if (createVerificationEnabled && !tokenValid) {
+          return htmlResponse(getVerifyPage(name));
+        }
+        return htmlResponse(getCreatePage(name, accessPasswordEnabled));
+      }
+
+      const meta = {
+        name,
+        hasPassword: !!row.password_hash,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        expiresInDays: row.expires_in_days,
+        enableMarkdown: row.enable_markdown === 1,
+        createVerificationEnabled,
+        accessPasswordEnabled,
+        // 无密码剪贴板：内容直接内联进页面，省去一次 API 往返；有密码则必须验证后获取
+        inlineContent: row.password_hash ? null : row.content
+      };
+      return htmlResponse(getOpenPage(meta));
+    } catch (err) {
+      console.error('Unhandled error:', err);
+      if (path.startsWith('/api/')) {
+        return jsonResponse({ error: '服务器内部错误，请稍后再试' }, 500);
+      }
+      return new Response('Internal Server Error', { status: 500 });
+    }
   },
 
   async scheduled(event, env) {
@@ -379,14 +411,14 @@ async function handleApiRequest(request, env, createVerificationEnabled, allowed
     return jsonResponse({ error: '请求方法不允许' }, 405);
   }
 
-  // CSRF 防护：浏览器跨站 POST 必然携带 Origin，与本站不一致时直接拒绝
+  // CSRF 防护：浏览器跨站 POST 必然携带 Origin，严格比对完整 origin（协议 + 主机 + 端口）
   const origin = request.headers.get('Origin');
   if (origin) {
-    let originHost = null;
+    let parsedOrigin = null;
     try {
-      originHost = new URL(origin).hostname;
+      parsedOrigin = new URL(origin).origin;
     } catch (e) {}
-    if (!originHost || originHost !== url.hostname) {
+    if (!parsedOrigin || parsedOrigin === 'null' || parsedOrigin !== url.origin) {
       return jsonResponse({ error: '请求来源不允许' }, 403);
     }
   }
@@ -418,13 +450,25 @@ async function handleApiRequest(request, env, createVerificationEnabled, allowed
 }
 
 // ---------- 认证辅助 ----------
-// 校验全局创建密码（仅在失败时计数，成功时清零）；返回 'ok' | 'wrong_password' | 'rate_limited'
-function checkGlobalPassword(request, password, allowedCreatePasswords) {
+// 校验全局创建密码（仅在失败时计数，成功时清零）；返回 'ok' | 'wrong_password' | 'rate_limited' | 'misconfigured'
+async function checkGlobalPassword(request, password, allowedCreatePasswords) {
+  if (!Array.isArray(allowedCreatePasswords) || allowedCreatePasswords.length === 0) {
+    return 'misconfigured';
+  }
   const ip = getClientIp(request);
   if (isRateLimitBlocked(ip, 'global-pwd', RATE_LIMITS.globalPassword)) {
     return 'rate_limited';
   }
-  if (!allowedCreatePasswords.some((allowed) => timingSafeEqual(password, allowed))) {
+  // 先对密码做 SHA-256 摘要再恒定时间比对，避免不等长明文泄露密码长度
+  const inputHash = await sha256Hex(password);
+  let matched = false;
+  for (const allowed of allowedCreatePasswords) {
+    const allowedHash = await sha256Hex(allowed);
+    if (timingSafeEqual(inputHash, allowedHash)) {
+      matched = true;
+    }
+  }
+  if (!matched) {
     recordRateLimitHit(ip, 'global-pwd', RATE_LIMITS.globalPassword);
     return 'wrong_password';
   }
@@ -523,7 +567,7 @@ function formatAliyunReason(labelsStr, reasonRaw) {
 function parseAliyunModerationResponse(json) {
   if (!json || typeof json !== 'object') return null;
   const code = json.Code ?? json.code;
-  if (code !== 200) return null;
+  if (code !== 200 && code !== '200') return null;
 
   const data = json.Data ?? json.data;
   if (!data || typeof data !== 'object') return { safe: true, reason: '' };
@@ -631,6 +675,37 @@ async function callAliyunTextModeration(config, chunk) {
   return json;
 }
 
+// 按字符长度分段：避免截断 UTF-16 代理对，并在相邻段保留少量重叠防止跨段绕过
+function splitModerationChunks(text, chunkSize, overlap) {
+  if (!text) return [];
+  if (text.length <= chunkSize) return [text];
+  const safeOverlap = Math.max(0, Math.min(overlap, Math.floor(chunkSize / 4)));
+  const chunks = [];
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(start + chunkSize, text.length);
+    // 避免在 UTF-16 高代理项（0xD800-0xDBFF）处截断 Emoji 等补充平面字符
+    if (end < text.length) {
+      const lastCode = text.charCodeAt(end - 1);
+      if (lastCode >= 0xD800 && lastCode <= 0xDBFF && end - start > 1) {
+        end -= 1;
+      }
+    }
+    chunks.push(text.slice(start, end));
+    if (end >= text.length) break;
+    let nextStart = end - safeOverlap;
+    // 若回退落在了低代理项（0xDC00-0xDFFF），向后移一位对齐到完整字符边界
+    if (nextStart > start) {
+      const firstCode = text.charCodeAt(nextStart);
+      if (firstCode >= 0xDC00 && firstCode <= 0xDFFF) {
+        nextStart += 1;
+      }
+    }
+    start = nextStart > start ? nextStart : end;
+  }
+  return chunks;
+}
+
 async function moderateClipboardContent(env, name, content) {
   const config = getAliyunModerationConfig(env);
   if (!config.enabled) {
@@ -647,23 +722,31 @@ async function moderateClipboardContent(env, name, content) {
     ? ALIYUN_MODERATION_LLM_CHUNK_SIZE
     : ALIYUN_MODERATION_DEFAULT_CHUNK_SIZE;
   const fullText = `${name}\n${content}`;
-  const chunks = [];
-  for (let i = 0; i < fullText.length; i += chunkSize) {
-    chunks.push(fullText.slice(i, i + chunkSize));
+  const chunks = splitModerationChunks(fullText, chunkSize, ALIYUN_MODERATION_CHUNK_OVERLAP);
+
+  if (chunks.length > ALIYUN_MODERATION_MAX_CHUNKS) {
+    return {
+      ok: false,
+      status: 413,
+      error: `内容分段数（${chunks.length}）超出安全审查单次上限（${ALIYUN_MODERATION_MAX_CHUNKS} 段），请精简内容后重试`
+    };
   }
 
   try {
-    for (let i = 0; i < chunks.length; i++) {
-      const json = await callAliyunTextModeration(config, chunks[i]);
-      const parsed = parseAliyunModerationResponse(json);
-      if (!parsed) {
-        console.error('Unexpected Aliyun moderation response:', JSON.stringify(json));
-        if (config.failOpen) return { ok: true };
-        return { ok: false, status: 503, error: '内容安全审查服务响应异常，请稍后再试' };
-      }
-      if (!parsed.safe) {
-        const detail = parsed.reason ? `（${parsed.reason}）` : '';
-        return { ok: false, status: 422, error: `内容未通过安全审查${detail}` };
+    for (let i = 0; i < chunks.length; i += ALIYUN_MODERATION_CONCURRENCY) {
+      const batch = chunks.slice(i, i + ALIYUN_MODERATION_CONCURRENCY);
+      const responses = await Promise.all(batch.map((chunk) => callAliyunTextModeration(config, chunk)));
+      for (const json of responses) {
+        const parsed = parseAliyunModerationResponse(json);
+        if (!parsed) {
+          console.error('Unexpected Aliyun moderation response:', JSON.stringify(json));
+          if (config.failOpen) return { ok: true };
+          return { ok: false, status: 503, error: '内容安全审查服务响应异常，请稍后再试' };
+        }
+        if (!parsed.safe) {
+          const detail = parsed.reason ? `（${parsed.reason}）` : '';
+          return { ok: false, status: 422, error: `内容未通过安全审查${detail}` };
+        }
       }
     }
     return { ok: true };
@@ -694,7 +777,10 @@ async function verifyCreatePassword(body, request, env, createVerificationEnable
     return jsonResponse({ error: '验证配置错误，请联系管理员' }, 500);
   }
 
-  const auth = checkGlobalPassword(request, password, allowedCreatePasswords);
+  const auth = await checkGlobalPassword(request, password, allowedCreatePasswords);
+  if (auth === 'misconfigured') {
+    return jsonResponse({ error: '验证配置错误，请联系管理员' }, 500);
+  }
   if (auth === 'rate_limited') {
     return jsonResponse({ error: '尝试次数过多，请稍后再试' }, 429);
   }
@@ -729,7 +815,7 @@ async function createClipboard(body, request, env, createVerificationEnabled, ac
   if (typeof content !== 'string' || content.trim() === '') {
     return jsonResponse({ error: '内容不能为空' }, 400);
   }
-  if (content.length > MAX_CONTENT_LENGTH) {
+  if (getByteLength(content) > MAX_CONTENT_LENGTH) {
     return jsonResponse({ error: '内容过长，最多 100KB' }, 413);
   }
   if (password !== undefined && password !== null && typeof password !== 'string') {
@@ -775,6 +861,10 @@ async function createClipboard(body, request, env, createVerificationEnabled, ac
   const markdownEnabled = enableMarkdown === false ? 0 : 1;
 
   try {
+    // 若存在同名但已过期的历史记录（尚未被 Cron 清理），先惰性删除再写入，避免误报 409 冲突
+    await env.DB.prepare(
+      'DELETE FROM clipboards WHERE name = ? AND expires_at IS NOT NULL AND expires_at <= ?'
+    ).bind(name, now).run();
     await env.DB.prepare(
       'INSERT INTO clipboards (name, content, password_hash, created_at, updated_at, expires_in_days, expires_at, enable_markdown) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
     ).bind(name, content, passwordHash, now, now, days, expiresAt, markdownEnabled).run();
@@ -829,7 +919,7 @@ async function updateClipboard(body, request, env, createVerificationEnabled, al
   if (content.trim() === '') {
     return jsonResponse({ error: '内容不能为空' }, 400);
   }
-  if (content.length > MAX_CONTENT_LENGTH) {
+  if (getByteLength(content) > MAX_CONTENT_LENGTH) {
     return jsonResponse({ error: '内容过长，最多 100KB' }, 413);
   }
 
@@ -841,7 +931,10 @@ async function updateClipboard(body, request, env, createVerificationEnabled, al
     if (!createPassword || typeof createPassword !== 'string') {
       return jsonResponse({ error: '需要全局创建密码' }, 401);
     }
-    const globalAuth = checkGlobalPassword(request, createPassword, allowedCreatePasswords);
+    const globalAuth = await checkGlobalPassword(request, createPassword, allowedCreatePasswords);
+    if (globalAuth === 'misconfigured') {
+      return jsonResponse({ error: '验证配置错误，请联系管理员' }, 500);
+    }
     if (globalAuth === 'rate_limited') {
       return jsonResponse({ error: '尝试次数过多，请稍后再试' }, 429);
     }
@@ -920,7 +1013,10 @@ async function deleteClipboard(body, request, env, createVerificationEnabled, al
     if (!createPassword || typeof createPassword !== 'string') {
       return jsonResponse({ error: '需要全局创建密码' }, 401);
     }
-    const globalAuth = checkGlobalPassword(request, createPassword, allowedCreatePasswords);
+    const globalAuth = await checkGlobalPassword(request, createPassword, allowedCreatePasswords);
+    if (globalAuth === 'misconfigured') {
+      return jsonResponse({ error: '验证配置错误，请联系管理员' }, 500);
+    }
     if (globalAuth === 'rate_limited') {
       return jsonResponse({ error: '尝试次数过多，请稍后再试' }, 429);
     }
@@ -1057,7 +1153,7 @@ function getVerifyPage(name) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, password })
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({ error: '服务返回异常（HTTP ' + res.status + '）' }));
         if (res.ok) {
           // 令牌已通过 HttpOnly Cookie 下发，URL 中不再携带
           window.location.href = '/' + encodeURIComponent(name);
@@ -1095,7 +1191,8 @@ function getCreatePage(name, accessPasswordEnabled = true) {
   <script src="https://cdn.jsdelivr.net/npm/luogu-renderer@1.0.5/dist/luogu-new-renderer.iife.js" integrity="sha384-uvo+AtndM549/9r8QeKtZ5fKy+TjqF/ssIXqMp2Fj4LZovtfKymdOjOkVFGtoX9S" crossorigin="anonymous"></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" integrity="sha384-wcIxkf4k558AjM3Yz3BBFQUbk/zgIYC2R0QpeeYb+TwlBVMrlgLqwRjRtGZiK7ww" crossorigin="anonymous">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css" integrity="sha384-rCCjoCPCsizaAAYVoz1Q0CmCTvnctK0JkfCSjx7IIxexTBg+uCKtFYycedUjMyA2" crossorigin="anonymous">
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
+  <!-- TODO: 建议补充经验证的 SRI integrity 属性（可运行 curl -s https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js | openssl dgst -sha384 -binary | openssl base64 -A 获取） -->
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js" crossorigin="anonymous"></script>
   <style>
     ${getMarkdownStyles()}
     body, html { height: 100%; }
@@ -1186,13 +1283,45 @@ function getCreatePage(name, accessPasswordEnabled = true) {
         }
       } catch (e) {
         if (seq !== renderSeq) return;
-        renderAvailable = false;
+        // 仅本次降级纯文本，不永久关闭渲染，避免输入未闭合语法后无法恢复预览
         preview.textContent = text;
       }
     }
 
-    document.getElementById('content').addEventListener('input', updatePreview);
-    document.getElementById('enableMarkdown').addEventListener('change', updatePreview);
+    let previewDebounceTimer = null;
+    function schedulePreview() {
+      clearTimeout(previewDebounceTimer);
+      previewDebounceTimer = setTimeout(updatePreview, 180);
+    }
+
+    document.getElementById('content').addEventListener('input', schedulePreview);
+    document.getElementById('enableMarkdown').addEventListener('change', () => {
+      clearTimeout(previewDebounceTimer);
+      updatePreview();
+    });
+
+    // 预览区代码块一键复制按钮（事件委托）
+    document.addEventListener('click', async (e) => {
+      const btn = e.target.closest('.copy-button');
+      if (!btn) return;
+      const pre = btn.closest('.code-container')?.querySelector('pre');
+      if (!pre) return;
+      const text = pre.querySelector('code')?.innerText ?? pre.innerText;
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (err) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      btn.style.color = '#16a34a';
+      setTimeout(() => { btn.style.color = ''; }, 1500);
+    });
 
     document.getElementById('createBtn').addEventListener('click', async () => {
       const btn = document.getElementById('createBtn');
@@ -1201,13 +1330,13 @@ function getCreatePage(name, accessPasswordEnabled = true) {
       const content = document.getElementById('content').value;
       const passwordInput = document.getElementById('password');
       const password = passwordInput ? passwordInput.value : '';
-      const expiresInDays = parseInt(document.getElementById('expiresInDays').value);
+      const expiresInDays = parseInt(document.getElementById('expiresInDays').value, 10);
       const enableMarkdown = document.getElementById('enableMarkdown').checked;
       if (!content || content.trim() === '') {
         errorEl.textContent = '内容不能为空';
         return;
       }
-      if (content.length > 102400) {
+      if (new TextEncoder().encode(content).length > 102400) {
         errorEl.textContent = '内容过长（最多 100KB）';
         return;
       }
@@ -1219,7 +1348,7 @@ function getCreatePage(name, accessPasswordEnabled = true) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, content, password, expiresInDays, enableMarkdown })
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({ error: '服务返回异常（HTTP ' + res.status + '）' }));
         if (res.ok) {
           window.location.href = '/' + encodeURIComponent(name);
         } else {
@@ -1328,7 +1457,8 @@ function getOpenPage(meta) {
   <script src="https://cdn.jsdelivr.net/npm/luogu-renderer@1.0.5/dist/luogu-new-renderer.iife.js" integrity="sha384-uvo+AtndM549/9r8QeKtZ5fKy+TjqF/ssIXqMp2Fj4LZovtfKymdOjOkVFGtoX9S" crossorigin="anonymous"></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" integrity="sha384-wcIxkf4k558AjM3Yz3BBFQUbk/zgIYC2R0QpeeYb+TwlBVMrlgLqwRjRtGZiK7ww" crossorigin="anonymous">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css" integrity="sha384-rCCjoCPCsizaAAYVoz1Q0CmCTvnctK0JkfCSjx7IIxexTBg+uCKtFYycedUjMyA2" crossorigin="anonymous">
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
+  <!-- TODO: 建议补充经验证的 SRI integrity 属性 -->
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js" crossorigin="anonymous"></script>
   ` : '';
 
   const markdownStyles = enableMarkdown ? getMarkdownStyles() : '';
@@ -1443,6 +1573,7 @@ function getOpenPage(meta) {
     let renderAvailable = enableMarkdown;
     let isEditing = false;
     let isOpeningEditor = false;
+    let isDeleting = false;
     let toastTimer = null;
 
     function showToast(message) {
@@ -1489,7 +1620,7 @@ function getOpenPage(meta) {
 
     async function renderMarkdown(text) {
       if (!enableMarkdown || !renderAvailable || !renderer) return null;
-      try { return await renderer.render(text); } catch (e) { renderAvailable = false; return null; }
+      try { return await renderer.render(text); } catch (e) { return null; }
     }
 
     function showWarning(message) {
@@ -1625,9 +1756,14 @@ function getOpenPage(meta) {
       });
     }
 
+    let editPreviewDebounceTimer = null;
     function updateEditPreview() {
       const text = document.getElementById('editContent').value;
       setContent(document.getElementById('editPreview'), text);
+    }
+    function scheduleEditPreview() {
+      clearTimeout(editPreviewDebounceTimer);
+      editPreviewDebounceTimer = setTimeout(updateEditPreview, 180);
     }
 
     async function parseJson(res) {
@@ -1725,13 +1861,17 @@ function getOpenPage(meta) {
         isOpeningEditor = false;
       }
     });
-    document.getElementById('editContent').addEventListener('input', updateEditPreview);
+    document.getElementById('editContent').addEventListener('input', scheduleEditPreview);
     document.getElementById('cancelBtn').addEventListener('click', showPreview);
 
     document.getElementById('saveBtn').addEventListener('click', async () => {
       const saveBtn = document.getElementById('saveBtn');
       const content = document.getElementById('editContent').value;
-      if (content.length > 102400) {
+      if (!content || content.trim() === '') {
+        document.getElementById('editError').textContent = '内容不能为空';
+        return;
+      }
+      if (new TextEncoder().encode(content).length > 102400) {
         document.getElementById('editError').textContent = '内容过长（最多 100KB）';
         return;
       }
@@ -1743,9 +1883,10 @@ function getOpenPage(meta) {
       document.getElementById('editError').textContent = '';
 
       function buildBody() {
-        const b = { name, content, password: currentPassword, createPassword: globalPassword, expiresInDays: editExpiresInDays };
+        const b = { name, content, password: currentPassword, createPassword: globalPassword };
+        if (Number.isInteger(editExpiresInDays)) { b.expiresInDays = editExpiresInDays; }
         if (clearPassword) { b.newPassword = ''; }
-        else if (newPassword) { b.newPassword = newPassword; }
+        else if (newPassword.trim() !== '') { b.newPassword = newPassword; }
         return b;
       }
 
@@ -1771,12 +1912,14 @@ function getOpenPage(meta) {
         }
         if (res.ok) {
           originalContent = content;
-          expiresInDays = editExpiresInDays;
+          if (Number.isInteger(editExpiresInDays)) {
+            expiresInDays = editExpiresInDays;
+          }
           // 同步更新本地访问密码，避免本次页面内再次编辑/删除时仍提交旧密码
           if (clearPassword) {
             currentPassword = '';
-          } else if (newPassword) {
-            currentPassword = newPassword.trim() !== '' ? newPassword : '';
+          } else if (newPassword.trim() !== '') {
+            currentPassword = newPassword;
           }
           updatedAt = Date.now();
           document.getElementById('updatedAtDisplay').textContent = formatLocalTime(updatedAt);
@@ -1796,15 +1939,17 @@ function getOpenPage(meta) {
     });
 
     document.getElementById('deleteBtn').addEventListener('click', async () => {
+      if (isDeleting) return;
+      isDeleting = true;
       const deleteBtn = document.getElementById('deleteBtn');
-      if (createVerificationEnabled) {
-        try { globalPassword = await promptGlobalPassword(); } catch (e) { return; }
-      }
-      const confirmed = await confirmAction('确认删除', '确定要删除这个剪贴板吗？此操作不可撤销。');
-      if (!confirmed) return;
-      deleteBtn.disabled = true;
-      deleteBtn.textContent = '删除中…';
       try {
+        if (createVerificationEnabled) {
+          try { globalPassword = await promptGlobalPassword(); } catch (e) { return; }
+        }
+        const confirmed = await confirmAction('确认删除', '确定要删除这个剪贴板吗？此操作不可撤销。');
+        if (!confirmed) return;
+        deleteBtn.disabled = true;
+        deleteBtn.textContent = '删除中…';
         let res = await fetch('/api/delete', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1831,6 +1976,7 @@ function getOpenPage(meta) {
       } catch (err) {
         showToast('网络错误，请检查连接');
       } finally {
+        isDeleting = false;
         deleteBtn.disabled = false;
         deleteBtn.textContent = '删除';
       }
@@ -1842,12 +1988,14 @@ function getOpenPage(meta) {
       if (!btn) return;
       const pre = btn.closest('.code-container')?.querySelector('pre');
       if (!pre) return;
-      const text = pre.innerText;
+      const text = pre.querySelector('code')?.innerText ?? pre.innerText;
       try {
         await navigator.clipboard.writeText(text);
       } catch (err) {
         const ta = document.createElement('textarea');
         ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
         document.body.appendChild(ta);
         ta.select();
         document.execCommand('copy');
