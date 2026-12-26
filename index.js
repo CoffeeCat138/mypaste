@@ -276,12 +276,26 @@ function jsonResponse(obj, status = 200, extraHeaders = {}) {
   });
 }
 
+const HTML_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net",
+  "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+  "font-src 'self' https://cdn.jsdelivr.net data:",
+  "img-src 'self' https: http: data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'"
+].join('; ');
+
 function htmlResponse(html, status = 200) {
   return new Response(html, {
     status,
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
+      'Content-Security-Policy': HTML_CSP,
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'strict-origin-when-cross-origin'
@@ -732,29 +746,38 @@ async function moderateClipboardContent(env, name, content) {
     };
   }
 
-  try {
-    for (let i = 0; i < chunks.length; i += ALIYUN_MODERATION_CONCURRENCY) {
-      const batch = chunks.slice(i, i + ALIYUN_MODERATION_CONCURRENCY);
-      const responses = await Promise.all(batch.map((chunk) => callAliyunTextModeration(config, chunk)));
-      for (const json of responses) {
-        const parsed = parseAliyunModerationResponse(json);
-        if (!parsed) {
-          console.error('Unexpected Aliyun moderation response:', JSON.stringify(json));
-          if (config.failOpen) return { ok: true };
-          return { ok: false, status: 503, error: '内容安全审查服务响应异常，请稍后再试' };
+  for (let i = 0; i < chunks.length; i += ALIYUN_MODERATION_CONCURRENCY) {
+    const batch = chunks.slice(i, i + ALIYUN_MODERATION_CONCURRENCY);
+    const settled = await Promise.allSettled(
+      batch.map((chunk) => callAliyunTextModeration(config, chunk))
+    );
+    let batchError = null;
+    for (const outcome of settled) {
+      if (outcome.status === 'rejected') {
+        console.error('Aliyun moderation failed:', outcome.reason);
+        if (!config.failOpen && !batchError) {
+          batchError = { ok: false, status: 503, error: '内容安全审查服务暂时不可用，请稍后再试' };
         }
-        if (!parsed.safe) {
-          const detail = parsed.reason ? `（${parsed.reason}）` : '';
-          return { ok: false, status: 422, error: `内容未通过安全审查${detail}` };
+        continue;
+      }
+      const parsed = parseAliyunModerationResponse(outcome.value);
+      if (!parsed) {
+        console.error('Unexpected Aliyun moderation response:', JSON.stringify(outcome.value));
+        if (!config.failOpen && !batchError) {
+          batchError = { ok: false, status: 503, error: '内容安全审查服务响应异常，请稍后再试' };
         }
+        continue;
+      }
+      if (!parsed.safe) {
+        const detail = parsed.reason ? `（${parsed.reason}）` : '';
+        return { ok: false, status: 422, error: `内容未通过安全审查${detail}` };
       }
     }
-    return { ok: true };
-  } catch (err) {
-    console.error('Aliyun moderation failed:', err);
-    if (config.failOpen) return { ok: true };
-    return { ok: false, status: 503, error: '内容安全审查服务暂时不可用，请稍后再试' };
+    if (batchError) {
+      return batchError;
+    }
   }
+  return { ok: true };
 }
 
 // ---------- 核心操作 ----------
@@ -843,7 +866,13 @@ async function createClipboard(body, request, env, createVerificationEnabled, ac
     }
   }
 
-  // 阿里云内容安全审查（在鉴权和基础校验通过后执行，避免无效请求消耗额度）
+  // 预检名称是否已被未过期剪贴板占用，避免重复请求先消耗阿里云审核额度再报 409
+  const existing = await getExistingClipboard(env, name);
+  if (existing) {
+    return jsonResponse({ error: '剪贴板已存在，请直接打开' }, 409);
+  }
+
+  // 阿里云内容安全审查（在鉴权、基础校验与存在性预检通过后执行，避免无效请求消耗额度）
   const moderation = await moderateClipboardContent(env, name, content);
   if (!moderation.ok) {
     return jsonResponse({ error: moderation.error }, moderation.status);
@@ -891,7 +920,7 @@ async function createClipboard(body, request, env, createVerificationEnabled, ac
 
 async function getClipboardContent(body, request, env) {
   const { name, password } = body;
-  if (!name) return jsonResponse({ error: '缺少剪贴板名称' }, 400);
+  if (typeof name !== 'string' || !name) return jsonResponse({ error: '缺少剪贴板名称' }, 400);
 
   const row = await getExistingClipboard(env, name);
   if (!row) return jsonResponse({ error: '剪贴板不存在或已过期' }, 404);
@@ -913,7 +942,7 @@ async function getClipboardContent(body, request, env) {
 
 async function updateClipboard(body, request, env, createVerificationEnabled, allowedCreatePasswords, accessPasswordEnabled) {
   const { name, content, password, createPassword, expiresInDays, newPassword } = body;
-  if (!name || typeof content !== 'string') {
+  if (typeof name !== 'string' || !name || typeof content !== 'string') {
     return jsonResponse({ error: '参数不完整' }, 400);
   }
   if (content.trim() === '') {
@@ -948,15 +977,23 @@ async function updateClipboard(body, request, env, createVerificationEnabled, al
   if (auth === 'wrong_password') return jsonResponse({ error: '密码错误' }, 403);
   if (auth === 'rate_limited') return jsonResponse({ error: '尝试次数过多，请稍后再试' }, 429);
 
-  // 处理过期时间变更
+  // 处理过期时间变更（显式传入 null 视为非法值，避免静默覆盖原过期策略）
   let newDays = null;
   let newExpiresAt = null;
   if (expiresInDays !== undefined) {
+    if (expiresInDays === null) {
+      return jsonResponse({ error: '无效的过期天数' }, 400);
+    }
     newDays = getValidExpiration(expiresInDays);
     if (newDays === null) {
       return jsonResponse({ error: '无效的过期天数' }, 400);
     }
     newExpiresAt = newDays > 0 ? Date.now() + daysToMillis(newDays) : null;
+  }
+
+  // 提前校验 newPassword 参数类型，避免畸形请求白白消耗内容安全审核额度
+  if (accessPasswordEnabled && newPassword !== undefined && typeof newPassword !== 'string') {
+    return jsonResponse({ error: '参数格式错误' }, 400);
   }
 
   // 阿里云内容安全审查
@@ -968,9 +1005,6 @@ async function updateClipboard(body, request, env, createVerificationEnabled, al
   // 处理访问密码变更：仅在启用访问密码功能时生效，空字符串表示清除密码
   let newPasswordHash = undefined; // undefined = 不修改；null = 清除密码
   if (accessPasswordEnabled && newPassword !== undefined) {
-    if (typeof newPassword !== 'string') {
-      return jsonResponse({ error: '参数格式错误' }, 400);
-    }
     if (newPassword.trim() !== '') {
       newPasswordHash = await hashPassword(newPassword, env);
     } else {
@@ -1003,7 +1037,7 @@ async function updateClipboard(body, request, env, createVerificationEnabled, al
 
 async function deleteClipboard(body, request, env, createVerificationEnabled, allowedCreatePasswords) {
   const { name, password, createPassword } = body;
-  if (!name) return jsonResponse({ error: '缺少剪贴板名称' }, 400);
+  if (typeof name !== 'string' || !name) return jsonResponse({ error: '缺少剪贴板名称' }, 400);
 
   const row = await getExistingClipboard(env, name);
   if (!row) return jsonResponse({ error: '剪贴板不存在或已过期' }, 404);
@@ -1191,8 +1225,7 @@ function getCreatePage(name, accessPasswordEnabled = true) {
   <script src="https://cdn.jsdelivr.net/npm/luogu-renderer@1.0.5/dist/luogu-new-renderer.iife.js" integrity="sha384-uvo+AtndM549/9r8QeKtZ5fKy+TjqF/ssIXqMp2Fj4LZovtfKymdOjOkVFGtoX9S" crossorigin="anonymous"></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" integrity="sha384-wcIxkf4k558AjM3Yz3BBFQUbk/zgIYC2R0QpeeYb+TwlBVMrlgLqwRjRtGZiK7ww" crossorigin="anonymous">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css" integrity="sha384-rCCjoCPCsizaAAYVoz1Q0CmCTvnctK0JkfCSjx7IIxexTBg+uCKtFYycedUjMyA2" crossorigin="anonymous">
-  <!-- TODO: 建议补充经验证的 SRI integrity 属性（可运行 curl -s https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js | openssl dgst -sha384 -binary | openssl base64 -A 获取） -->
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js" integrity="sha384-eEu5CTj3qGvu9PdJuS+YlkNi7d2XxQROAFYOr59zgObtlcux1ae1Il3u7jvdCSWu" crossorigin="anonymous"></script>
   <style>
     ${getMarkdownStyles()}
     body, html { height: 100%; }
@@ -1457,8 +1490,7 @@ function getOpenPage(meta) {
   <script src="https://cdn.jsdelivr.net/npm/luogu-renderer@1.0.5/dist/luogu-new-renderer.iife.js" integrity="sha384-uvo+AtndM549/9r8QeKtZ5fKy+TjqF/ssIXqMp2Fj4LZovtfKymdOjOkVFGtoX9S" crossorigin="anonymous"></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" integrity="sha384-wcIxkf4k558AjM3Yz3BBFQUbk/zgIYC2R0QpeeYb+TwlBVMrlgLqwRjRtGZiK7ww" crossorigin="anonymous">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css" integrity="sha384-rCCjoCPCsizaAAYVoz1Q0CmCTvnctK0JkfCSjx7IIxexTBg+uCKtFYycedUjMyA2" crossorigin="anonymous">
-  <!-- TODO: 建议补充经验证的 SRI integrity 属性 -->
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js" integrity="sha384-eEu5CTj3qGvu9PdJuS+YlkNi7d2XxQROAFYOr59zgObtlcux1ae1Il3u7jvdCSWu" crossorigin="anonymous"></script>
   ` : '';
 
   const markdownStyles = enableMarkdown ? getMarkdownStyles() : '';
@@ -1544,12 +1576,37 @@ function getOpenPage(meta) {
             <button id="saveBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg text-sm disabled:opacity-50 disabled:cursor-not-allowed">保存</button>
             <button id="cancelBtn" class="bg-gray-200 hover:bg-gray-300 text-gray-800 px-4 py-2 rounded-lg text-sm">取消</button>
           </div>
-          <p id="editError" class="text-red-500 mt-3"></p>
+          <p id="editError" class="text-red-500 mt-3 max-w-6xl mx-auto"></p>
         </div>
       </div>
     </div>
     ${getFooterHtml()}
   </div>
+
+  <div id="globalPasswordModal" class="hidden fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+    <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-sm mx-4">
+      <h3 class="text-lg font-semibold mb-4">需要全局创建密码</h3>
+      <form id="globalPasswordForm">
+        <input type="password" id="globalPasswordInput" class="w-full border border-gray-300 rounded-lg px-3 py-2 mb-4 focus:ring-2 focus:ring-blue-500" placeholder="请输入全局密码">
+        <p id="globalPasswordError" class="text-red-500 text-sm mb-4 hidden"></p>
+        <div class="flex space-x-2 justify-end">
+          <button type="button" id="globalPasswordCancel" class="bg-gray-200 hover:bg-gray-300 text-gray-800 px-4 py-2 rounded-lg text-sm">取消</button>
+          <button type="submit" id="globalPasswordConfirm" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg text-sm disabled:opacity-50 disabled:cursor-not-allowed">确认</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  <div id="confirmModal" class="hidden fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+    <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-sm mx-4">
+      <h3 id="confirmModalTitle" class="text-lg font-semibold mb-2">确认操作</h3>
+      <p id="confirmModalMessage" class="text-sm text-gray-600 mb-5"></p>
+      <div class="flex space-x-2 justify-end">
+        <button type="button" id="confirmModalCancel" class="bg-gray-200 hover:bg-gray-300 text-gray-800 px-4 py-2 rounded-lg text-sm">取消</button>
+        <button type="button" id="confirmModalOk" class="bg-red-600 hover:bg-red-700 text-white px-4 py-2 rounded-lg text-sm">确认删除</button>
+      </div>
+    </div>
+  </div>
+  <div id="toastBanner" class="hidden fixed bottom-6 right-6 bg-gray-900 text-white text-sm px-4 py-2.5 rounded-lg shadow-lg z-50 max-w-sm"></div>
 
   <script>
     const name = ${safeJsonStringify(name)};
@@ -1629,6 +1686,12 @@ function getOpenPage(meta) {
       banner.classList.remove('hidden');
     }
 
+    function hideWarning() {
+      const banner = document.getElementById('warningBanner');
+      banner.textContent = '';
+      banner.classList.add('hidden');
+    }
+
     let renderSeq = 0; // 丢弃过期渲染结果，避免快速输入时预览错乱
 
     async function setContent(container, text) {
@@ -1637,6 +1700,7 @@ function getOpenPage(meta) {
         const rendered = await renderMarkdown(text);
         if (seq !== renderSeq) return; // 已有更新的渲染请求，丢弃本次结果
         if (rendered !== null && window.DOMPurify && typeof window.DOMPurify.sanitize === 'function') {
+          hideWarning();
           container.innerHTML = window.DOMPurify.sanitize(rendered);
         } else {
           container.textContent = text;
@@ -1645,6 +1709,7 @@ function getOpenPage(meta) {
           else showWarning('⚠️ 渲染时出现错误，已显示原始文本。');
         }
       } else {
+        hideWarning();
         container.textContent = text;
       }
     }
@@ -1676,6 +1741,7 @@ function getOpenPage(meta) {
         editPwdEl.disabled = false;
       }
       if (editClearEl) editClearEl.checked = false;
+      document.getElementById('editError').textContent = '';
       document.getElementById('editContent').value = originalContent;
       updateEditPreview();
       document.getElementById('previewMode').classList.add('hidden');
@@ -1822,21 +1888,26 @@ function getOpenPage(meta) {
     }
 
     async function copyContent() {
+      let copied = false;
       try {
         await navigator.clipboard.writeText(originalContent);
-        const btn = document.getElementById('copyBtn');
-        btn.textContent = '已复制';
-        setTimeout(() => btn.textContent = '复制', 2000);
+        copied = true;
       } catch (err) {
         const textarea = document.createElement('textarea');
         textarea.value = originalContent;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
         document.body.appendChild(textarea);
         textarea.select();
-        document.execCommand('copy');
+        copied = document.execCommand('copy');
         document.body.removeChild(textarea);
+      }
+      if (copied) {
         const btn = document.getElementById('copyBtn');
         btn.textContent = '已复制';
         setTimeout(() => btn.textContent = '复制', 2000);
+      } else {
+        showToast('复制失败，请手动复制');
       }
     }
 
@@ -2013,30 +2084,6 @@ function getOpenPage(meta) {
       }
     }
   </script>
-    <div id="globalPasswordModal" class="hidden fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-      <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-sm mx-4">
-        <h3 class="text-lg font-semibold mb-4">需要全局创建密码</h3>
-        <form id="globalPasswordForm">
-          <input type="password" id="globalPasswordInput" class="w-full border border-gray-300 rounded-lg px-3 py-2 mb-4 focus:ring-2 focus:ring-blue-500" placeholder="请输入全局密码">
-          <p id="globalPasswordError" class="text-red-500 text-sm mb-4 hidden"></p>
-          <div class="flex space-x-2 justify-end">
-            <button type="button" id="globalPasswordCancel" class="bg-gray-200 hover:bg-gray-300 text-gray-800 px-4 py-2 rounded-lg text-sm">取消</button>
-            <button type="submit" id="globalPasswordConfirm" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg text-sm disabled:opacity-50 disabled:cursor-not-allowed">确认</button>
-          </div>
-        </form>
-      </div>
-    </div>
-    <div id="confirmModal" class="hidden fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-      <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-sm mx-4">
-        <h3 id="confirmModalTitle" class="text-lg font-semibold mb-2">确认操作</h3>
-        <p id="confirmModalMessage" class="text-sm text-gray-600 mb-5"></p>
-        <div class="flex space-x-2 justify-end">
-          <button type="button" id="confirmModalCancel" class="bg-gray-200 hover:bg-gray-300 text-gray-800 px-4 py-2 rounded-lg text-sm">取消</button>
-          <button type="button" id="confirmModalOk" class="bg-red-600 hover:bg-red-700 text-white px-4 py-2 rounded-lg text-sm">确认删除</button>
-        </div>
-      </div>
-    </div>
-    <div id="toastBanner" class="hidden fixed bottom-6 right-6 bg-gray-900 text-white text-sm px-4 py-2.5 rounded-lg shadow-lg z-50 max-w-sm"></div>
-  </body>
+</body>
 </html>`;
 }
